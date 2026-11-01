@@ -1,0 +1,17 @@
+model,threads,config,kind,same_as,nodes,median_ms,p90_ms,speedup,speedup_lo,speedup_hi,step_pct,step_lo,step_hi,rewrites,invalid
+tiny_transformer,1,original,reference,,352,20.872068,23.023895500000002,1.0,1.0,1.0,nan,nan,nan,,
+tiny_transformer,1,round trip,control,,254,21.278475999999998,23.996105099999998,0.980900511859966,0.9686323417649939,0.9927110666912591,-1.947138156123289,-3.2383452345154202,-0.7342452617852819,,
+tiny_transformer,1,+eliminate-identity,cumulative,,240,21.1890715,23.4538321,0.9850392925428563,0.9750959306782815,0.9950155644299303,0.4283451932026909,-0.6924764140808096,1.6678017654226738,eliminate-identity=14,
+tiny_transformer,1,+fold-constants,cumulative,,224,14.3506955,16.0446054,1.4544290205307469,1.433968710157344,1.4750222033608493,32.763289195876524,31.671665074126434,33.883376430918176,dce=16 eliminate-identity=14 fold-constants=16,
+tiny_transformer,1,+fold-conv-bn,cumulative,+fold-constants,224,14.3506955,16.0446054,1.4544290205307469,1.433968710157344,1.4750222033608493,0.0,0.0,0.0,dce=16 eliminate-identity=14 fold-constants=16,
+tiny_transformer,1,+fuse-conv-relu,cumulative,+fold-constants,224,14.3506955,16.0446054,1.4544290205307469,1.433968710157344,1.4750222033608493,0.0,0.0,0.0,dce=16 eliminate-identity=14 fold-constants=16,
+tiny_transformer,1,+fuse-layer-norm,cumulative,,160,13.895814,16.0884697,1.5020399668562057,1.4833600909627949,1.518833245604792,2.17937915878772,1.23091995802389,3.120860670348566,dce=32 eliminate-identity=14 fold-constants=16 fuse-layer-norm=8,
+tiny_transformer,1,+fuse-gelu,cumulative,,144,13.504053500000001,14.9839132,1.5456150258883377,1.530276792825377,1.5665362111174082,1.8769606346625474,1.1067897736722636,2.8822952002884215,dce=44 eliminate-identity=14 fold-constants=16 fuse-gelu=4 fuse-layer-norm=8,
+tiny_transformer,1,-eliminate-identity,leave-one-out,,214,nan,nan,nan,nan,nan,nan,nan,nan,dce=30 fold-constants=16 fuse-gelu=4 fuse-layer-norm=1,Unrecognized attribute: axes for operator ReduceMean
+tiny_transformer,1,-fold-constants,leave-one-out,,160,18.6946135,21.052433699999998,1.1164749675086891,1.0999090481881213,1.132382984395318,24.86845098434903,23.76497946921215,26.254579901289876,dce=28 eliminate-identity=14 fuse-gelu=4 fuse-layer-norm=8,
+tiny_transformer,1,-fold-conv-bn,leave-one-out,+fuse-gelu,144,13.504053500000001,14.9839132,1.5456150258883377,1.530276792825377,1.5665362111174082,0.0,0.0,0.0,dce=44 eliminate-identity=14 fold-constants=16 fuse-gelu=4 fuse-layer-norm=8,
+tiny_transformer,1,-fuse-conv-relu,leave-one-out,+fuse-gelu,144,13.504053500000001,14.9839132,1.5456150258883377,1.530276792825377,1.5665362111174082,0.0,0.0,0.0,dce=44 eliminate-identity=14 fold-constants=16 fuse-gelu=4 fuse-layer-norm=8,
+tiny_transformer,1,-fuse-layer-norm,leave-one-out,,208,nan,nan,nan,nan,nan,nan,nan,nan,dce=28 eliminate-identity=14 fold-constants=16 fuse-gelu=4,Unrecognized attribute: axes for operator ReduceMean
+tiny_transformer,1,-fuse-gelu,leave-one-out,+fuse-layer-norm,160,13.895814,16.0884697,1.5020399668562057,1.4833600909627949,1.518833245604792,1.8769606346625474,1.1067897736722636,2.8822952002884215,dce=32 eliminate-identity=14 fold-constants=16 fuse-layer-norm=8,
+tiny_transformer,1,ORT extended,reference,,352,13.807400000000001,15.190192,1.5116580963830988,1.4928804076985258,1.5265540766304202,nan,nan,nan,,
+tiny_transformer,1,ORT all,reference,,352,13.733041499999999,15.254967,1.5198430733643382,1.5028778645761778,1.5379422226820805,nan,nan,nan,,
