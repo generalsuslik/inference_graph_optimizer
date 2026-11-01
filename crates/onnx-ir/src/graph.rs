@@ -1,4 +1,7 @@
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+};
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct NodeId(pub u32);
@@ -48,6 +51,53 @@ impl Tensor {
             dims,
             data: vec![0.0; size],
         }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum ElemType {
+    Float,
+    Double,
+    Float16,
+    BFloat16,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Bool,
+}
+
+impl ElemType {
+    /// Bytes per element.
+    pub fn size(self) -> usize {
+        match self {
+            ElemType::Int8 | ElemType::UInt8 | ElemType::Bool => 1,
+            ElemType::Float16 | ElemType::BFloat16 | ElemType::Int16 | ElemType::UInt16 => 2,
+            ElemType::Float | ElemType::Int32 | ElemType::UInt32 => 4,
+            ElemType::Double | ElemType::Int64 | ElemType::UInt64 => 8,
+        }
+    }
+}
+
+/// Static type of a value: its element type and every dimension.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TensorType {
+    pub elem: ElemType,
+    pub dims: Vec<usize>,
+}
+
+impl TensorType {
+    pub fn new(elem: ElemType, dims: Vec<usize>) -> Self {
+        TensorType { elem, dims }
+    }
+
+    /// Bytes a tensor of this type occupies.
+    pub fn size_bytes(&self) -> usize {
+        self.dims.iter().product::<usize>() * self.elem.size()
     }
 }
 
@@ -154,6 +204,9 @@ pub struct Value {
     pub name: String,
     pub producer: Option<NodeId>,
     pub consumers: Vec<NodeId>,
+    /// Element type and shape, when the model declares them. Passes keep the values they do not
+    /// remove (a fused node writes the value its subgraph wrote), so a declared type stays right.
+    pub ty: Option<TensorType>,
 }
 
 #[derive(Default)]
@@ -208,8 +261,13 @@ impl Graph {
             name: name.into(),
             producer: None,
             consumers: Vec::new(),
+            ty: None,
         });
         id
+    }
+
+    pub fn set_type(&mut self, id: ValueId, ty: TensorType) {
+        self.values[id.idx()].ty = Some(ty);
     }
 
     pub fn add_initializer(&mut self, name: impl Into<String>, tensor: Tensor) -> ValueId {
@@ -272,6 +330,35 @@ impl Graph {
     /// Number of live nodes.
     pub fn node_count(&self) -> usize {
         self.nodes.iter().flatten().count()
+    }
+
+    /// Live nodes in an order where every producer comes before its consumers, or `None` if the
+    /// graph has a cycle.
+    ///
+    /// Ties go to the lower [`NodeId`], so a graph that is already sorted keeps its order.
+    pub fn topo_order(&self) -> Option<Vec<NodeId>> {
+        let producer_of = |v: ValueId| self.value(v).and_then(|v| v.producer);
+        let mut pending: HashMap<NodeId, usize> = self
+            .nodes()
+            .map(|(id, node)| (id, node.inputs.iter().filter(|&&v| producer_of(v).is_some()).count()))
+            .collect();
+        let mut ready: BTreeSet<NodeId> = pending.iter().filter(|&(_, &n)| n == 0).map(|(&id, _)| id).collect();
+
+        let mut order = Vec::with_capacity(pending.len());
+        while let Some(id) = ready.pop_first() {
+            order.push(id);
+            for &output in &self.node(id).expect("pending holds live nodes").outputs {
+                // A consumer is listed once per input slot reading the value, matching the count above.
+                for &consumer in &self.values[output.idx()].consumers {
+                    let count = pending.get_mut(&consumer).expect("consumers are live nodes");
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.insert(consumer);
+                    }
+                }
+            }
+        }
+        (order.len() == pending.len()).then_some(order)
     }
 
     pub fn value(&self, id: ValueId) -> Option<&Value> {
@@ -362,5 +449,64 @@ impl Graph {
 
     pub fn remote_initializer(&mut self, id: ValueId) -> Option<Tensor> {
         self.initializers.remove(&id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relu(graph: &mut Graph, input: ValueId, output: ValueId) -> NodeId {
+        graph.add_node(OpType::Relu, "relu", vec![input], vec![output], Attrs::default())
+    }
+
+    #[test]
+    fn topo_order_puts_producers_first() {
+        // x -> a -> y, with the consumer created before its producer.
+        let mut graph = Graph::new();
+        let [x, a, y] = ["x", "a", "y"].map(|name| graph.add_value(name));
+        graph.inputs.push(x);
+        let second = relu(&mut graph, a, y);
+        let first = relu(&mut graph, x, a);
+
+        assert_eq!(graph.topo_order(), Some(vec![first, second]));
+    }
+
+    #[test]
+    fn topo_order_keeps_a_sorted_graph_as_is() {
+        // Two independent chains, interleaved by creation order.
+        let mut graph = Graph::new();
+        let [x, a, b, c, d] = ["x", "a", "b", "c", "d"].map(|name| graph.add_value(name));
+        let nodes = [relu(&mut graph, x, a), relu(&mut graph, x, b), relu(&mut graph, a, c), relu(&mut graph, b, d)];
+
+        assert_eq!(graph.topo_order(), Some(nodes.to_vec()));
+    }
+
+    #[test]
+    fn topo_order_skips_removed_nodes() {
+        let mut graph = Graph::new();
+        let [x, a, y] = ["x", "a", "y"].map(|name| graph.add_value(name));
+        let first = relu(&mut graph, x, a);
+        let second = relu(&mut graph, a, y);
+        graph.remove_node(first);
+
+        assert_eq!(graph.topo_order(), Some(vec![second]));
+    }
+
+    #[test]
+    fn topo_order_rejects_a_cycle() {
+        let mut graph = Graph::new();
+        let [a, b] = ["a", "b"].map(|name| graph.add_value(name));
+        relu(&mut graph, a, b);
+        relu(&mut graph, b, a);
+
+        assert_eq!(graph.topo_order(), None);
+    }
+
+    #[test]
+    fn sizes_a_type_by_its_element() {
+        assert_eq!(TensorType::new(ElemType::Float, vec![1, 128, 768]).size_bytes(), 393_216);
+        assert_eq!(TensorType::new(ElemType::Int64, vec![2, 3]).size_bytes(), 48);
+        assert_eq!(TensorType::new(ElemType::Bool, vec![]).size_bytes(), 1);
     }
 }

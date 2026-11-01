@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow, bail};
-use onnx_ir::{Attr, Attrs, Graph, OpType, Tensor, ValueId};
+use onnx_ir::{Attr, Attrs, ElemType, Graph, OpType, Tensor, TensorType, ValueId};
 use onnx_proto::attribute_proto::AttributeType;
 use onnx_proto::tensor_proto::{DataLocation, DataType};
-use onnx_proto::{AttributeProto, ModelProto, NodeProto, TensorProto};
+use onnx_proto::tensor_shape_proto::dimension;
+use onnx_proto::{AttributeProto, ModelProto, NodeProto, TensorProto, TypeProto, type_proto};
 
 use crate::{Model, is_default_domain};
 
@@ -99,6 +100,16 @@ impl Model {
                 .get(name)
                 .with_context(|| format!("graph output `{name}` is never produced"))?;
             graph.outputs.push(id);
+        }
+
+        // Types are only declared for the graph's edges unless shape inference filled
+        // `value_info` in for the intermediates.
+        for info in graph_proto.input.iter().chain(&graph_proto.output).chain(&graph_proto.value_info) {
+            if let Some(&id) = info.name.as_ref().and_then(|name| names.get(name))
+                && let Some(ty) = info.r#type.as_ref().and_then(tensor_type)
+            {
+                graph.set_type(id, ty);
+            }
         }
 
         graph
@@ -223,6 +234,45 @@ fn op_type(domain: &str, op: &str) -> OpType {
         "Gelu" => OpType::Gelu,
         other => OpType::Other(other.to_string()),
     }
+}
+
+/// The type `proto` declares, if it is a tensor with a fixed-size element type and every
+/// dimension a number rather than a symbol.
+fn tensor_type(proto: &TypeProto) -> Option<TensorType> {
+    let Some(type_proto::Value::TensorType(tensor)) = &proto.value else {
+        return None;
+    };
+    let elem = elem_type(DataType::try_from(tensor.elem_type?).ok()?)?;
+    let dims = tensor
+        .shape
+        .as_ref()?
+        .dim
+        .iter()
+        .map(|dim| match &dim.value {
+            Some(dimension::Value::DimValue(n)) => usize::try_from(*n).ok(),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    Some(TensorType::new(elem, dims))
+}
+
+pub(crate) fn elem_type(data_type: DataType) -> Option<ElemType> {
+    Some(match data_type {
+        DataType::Float => ElemType::Float,
+        DataType::Double => ElemType::Double,
+        DataType::Float16 => ElemType::Float16,
+        DataType::Bfloat16 => ElemType::BFloat16,
+        DataType::Int8 => ElemType::Int8,
+        DataType::Int16 => ElemType::Int16,
+        DataType::Int32 => ElemType::Int32,
+        DataType::Int64 => ElemType::Int64,
+        DataType::Uint8 => ElemType::UInt8,
+        DataType::Uint16 => ElemType::UInt16,
+        DataType::Uint32 => ElemType::UInt32,
+        DataType::Uint64 => ElemType::UInt64,
+        DataType::Bool => ElemType::Bool,
+        _ => return None,
+    })
 }
 
 /// Splits attributes into the ones `Attr` can hold and the ones kept verbatim.

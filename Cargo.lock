@@ -270,12 +270,21 @@ name = "onnx-ir"
 version = "0.1.0"
 
 [[package]]
+name = "onnx-memory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "onnx-ir",
+]
+
+[[package]]
 name = "onnx-opt"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "onnx-io",
+ "onnx-memory",
  "onnx-passes",
 ]
 

@@ -6,5 +6,6 @@ edition = "2024"
 [dependencies]
 onnx-io.workspace = true
 onnx-passes.workspace = true
+onnx-memory.workspace = true
 anyhow.workspace = true
 clap.workspace = true

@@ -141,3 +141,45 @@ iteration changes nothing (at most `--max-iterations`, 10 by default):
 5. `fuse-layer-norm`
 6. `fuse-gelu`
 7. `dce`, which removes what the rewrites left behind
+
+
+## Static memory report
+
+`onnx-opt --memory-report` reports memory before and after the selected passes.
+The input must declare static tensor types and shapes for every named node output.
+The benchmark exporter already runs symbolic shape inference; re-export existing
+models to add that information:
+
+```sh
+benchmark/export.sh tiny_cnn
+cargo run --release -p onnx-opt -- \
+  benchmark/models/onnx/tiny_cnn.onnx -o /tmp/tiny_cnn.opt.onnx --memory-report
+```
+
+The report uses the same topological order as ONNX export. Each activation has
+an inclusive lifetime from its producing node to its final consumer. Graph outputs
+remain live until execution ends. A named output nobody consumes still needs
+memory at its producing node; an omitted optional output (an empty name) does not.
+Repeated reads of a value do not allocate extra copies.
+
+- **Activations, no reuse:** the sum of all produced tensor sizes.
+- **Peak live, lower bound:** the maximum sum of simultaneously live activations.
+  This is a lower bound for buffer placement under these lifetimes, before
+  alignment and fragmentation, with separate storage for every named output.
+- **Initializers:** retained weights and other constants, including non-f32
+  and externally stored tensors. This is their logical dense size, excluding
+  protobuf overhead and runtime weight packing.
+
+The input column describes the imported graph: numeric Constant nodes have
+already become initializers. To report an import/export round trip without
+optimization, pass `--passes ''`.
+
+This is a static analysis, not measured process memory or an allocation plan
+used by ONNX Runtime. Inputs belong to the caller. Kernel workspaces, tensor
+aliasing (including reshape views), and in-place operations are not modeled.
+Missing or symbolic activation shapes produce an error naming the value;
+unsupported initializer element widths also produce an error. Memory analysis
+finishes before the output file is written, so a reporting error leaves it intact.
+
+`onnx-memory::analyze` also exposes each value's lifetime and a per-step live-byte
+timeline for future buffer placement and plotting.

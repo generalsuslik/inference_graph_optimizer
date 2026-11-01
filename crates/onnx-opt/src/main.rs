@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use onnx_io::Model;
 use onnx_passes::pipeline::Pipeline;
@@ -23,12 +23,18 @@ struct Args {
     /// An empty list (`--passes ''`) runs none, which leaves an import/export round trip.
     #[arg(long, value_delimiter = ',')]
     passes: Option<Vec<String>>,
+
+    /// Report static activation memory and initializer bytes before and after optimization.
+    #[arg(long)]
+    memory_report: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
 
     let mut model = Model::load(&args.input)?;
+    let memory_before = args.memory_report.then(|| memory_stats(&model)).transpose()
+        .context("cannot report input model memory")?;
     let pipeline = match &args.passes {
         Some(names) => {
             let names: Vec<&str> = names.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
@@ -37,6 +43,8 @@ fn main() -> Result<()> {
         None => Pipeline::standard(args.max_iterations),
     };
     let report = pipeline.run(&mut model.graph);
+    let memory_after = args.memory_report.then(|| memory_stats(&model)).transpose()
+        .context("cannot report optimized model memory")?;
     model.save(&args.output)?;
 
     println!(
@@ -54,6 +62,21 @@ fn main() -> Result<()> {
     {
         println!("  default opset raised {before} -> {after}: the runtime must support opset {after}");
     }
+    if let (Some(before), Some(after)) = (memory_before, memory_after) {
+        println!("memory (bytes; inputs and kernel workspaces excluded):");
+        println!("  {:<28} {:>14} {:>14}", "", "input", "optimized");
+        for (name, before, after) in [
+            ("activations, no reuse", before.0.no_reuse_bytes, after.0.no_reuse_bytes),
+            ("peak live, lower bound", before.0.peak_live_bytes, after.0.peak_live_bytes),
+            ("initializers", before.1, after.1),
+        ] {
+            println!("  {name:<28} {before:>14} {after:>14}");
+        }
+    }
     println!("wrote {}", args.output.display());
     Ok(())
+}
+
+fn memory_stats(model: &Model) -> Result<(onnx_memory::MemoryReport, usize)> {
+    Ok((onnx_memory::analyze(&model.graph)?, model.initializer_bytes()?))
 }

@@ -1,7 +1,7 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
-use anyhow::{Result, bail};
-use onnx_ir::{Attr, Graph, NodeId, OpType, Tensor, ValueId};
+use anyhow::{Context, Result};
+use onnx_ir::{Attr, OpType, Tensor, ValueId};
 use onnx_proto::attribute_proto::AttributeType;
 use onnx_proto::tensor_proto::DataType;
 use onnx_proto::{AttributeProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto};
@@ -15,7 +15,8 @@ impl Model {
 
         let mut nodes = Vec::new();
         let mut uses_ms_domain = false;
-        for id in topo_order(graph)? {
+        // ONNX wants every producer before its consumers.
+        for id in graph.topo_order().context("graph has a cycle")? {
             let node = graph.node(id).expect("topo_order yields live nodes");
             let mut attribute: Vec<AttributeProto> = node
                 .attrs
@@ -125,37 +126,6 @@ fn min_ir_version(opset: i64) -> Option<i64> {
     })
 }
 
-/// Live nodes in an order where every producer comes before its consumers, as ONNX requires.
-///
-/// Ties go to the lower [`NodeId`], so a graph that is already sorted keeps its order.
-fn topo_order(graph: &Graph) -> Result<Vec<NodeId>> {
-    let producer_of = |v: ValueId| graph.value(v).and_then(|v| v.producer);
-    let mut pending: std::collections::HashMap<NodeId, usize> = graph
-        .nodes()
-        .map(|(id, node)| (id, node.inputs.iter().filter(|&&v| producer_of(v).is_some()).count()))
-        .collect();
-    let mut ready: BTreeSet<NodeId> = pending.iter().filter(|&(_, &n)| n == 0).map(|(&id, _)| id).collect();
-
-    let mut order = Vec::with_capacity(pending.len());
-    while let Some(id) = ready.pop_first() {
-        order.push(id);
-        for &output in &graph.node(id).expect("pending holds live nodes").outputs {
-            // A consumer is listed once per input slot reading the value, matching the count above.
-            for &consumer in &graph.value(output).expect("node outputs exist").consumers {
-                let count = pending.get_mut(&consumer).expect("consumers are live nodes");
-                *count -= 1;
-                if *count == 0 {
-                    ready.insert(consumer);
-                }
-            }
-        }
-    }
-    if order.len() != pending.len() {
-        bail!("graph has a cycle");
-    }
-    Ok(order)
-}
-
 fn attr_proto(name: &str, attr: &Attr) -> AttributeProto {
     let mut proto = AttributeProto {
         name: Some(name.to_string()),
@@ -196,8 +166,11 @@ fn f32_proto(name: String, tensor: &Tensor) -> TensorProto {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onnx_ir::{ElemType, TensorType};
     use onnx_passes::pipeline::Pipeline;
-    use onnx_proto::{GraphProto, ValueInfoProto};
+    use onnx_proto::tensor_shape_proto::dimension::Value::{DimParam, DimValue};
+    use onnx_proto::tensor_shape_proto::{Dimension, dimension};
+    use onnx_proto::{GraphProto, TensorShapeProto, TypeProto, ValueInfoProto, type_proto};
 
     fn tensor(name: &str, dims: &[i64], data: &[f32]) -> TensorProto {
         TensorProto {
@@ -362,6 +335,71 @@ mod tests {
         let model = Model::from_proto(proto).unwrap();
         let (_, w) = model.graph.initializers().find(|&(id, _)| model.graph.value(id).unwrap().name == "w").unwrap();
         assert_eq!(w.data, [1.0, 2.0]);
+    }
+
+    fn typed(name: &str, elem_type: DataType, dims: Vec<dimension::Value>) -> ValueInfoProto {
+        let dim = dims
+            .into_iter()
+            .map(|value| Dimension {
+                value: Some(value),
+                ..Default::default()
+            })
+            .collect();
+        ValueInfoProto {
+            name: Some(name.into()),
+            r#type: Some(TypeProto {
+                value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                    elem_type: Some(elem_type as i32),
+                    shape: Some(TensorShapeProto { dim }),
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The type the IR holds for the value named `name`.
+    fn ir_type(model: &Model, name: &str) -> Option<TensorType> {
+        model.graph.values().find(|(_, v)| v.name == name)?.1.ty.clone()
+    }
+
+    #[test]
+    fn reads_static_types() {
+        let mut proto = conv_bn_relu();
+        let graph_proto = proto.graph.as_mut().unwrap();
+        graph_proto.input = vec![typed("x", DataType::Float, [1, 1, 2, 2].map(DimValue).into())];
+        graph_proto.value_info = vec![
+            typed("h", DataType::Int64, [1, 2, 2, 2].map(DimValue).into()),
+            typed("b", DataType::Float, vec![DimParam("N".into()), DimValue(2), DimValue(2), DimValue(2)]),
+        ];
+        graph_proto.output = vec![typed("y", DataType::String, [1, 2, 2, 2].map(DimValue).into())];
+
+        let model = Model::from_proto(proto).unwrap();
+        assert_eq!(ir_type(&model, "x"), Some(TensorType::new(ElemType::Float, vec![1, 1, 2, 2])));
+        assert_eq!(ir_type(&model, "h"), Some(TensorType::new(ElemType::Int64, vec![1, 2, 2, 2])));
+        assert_eq!(ir_type(&model, "b"), None, "a symbolic dimension leaves the size unknown");
+        assert_eq!(ir_type(&model, "y"), None, "strings have no fixed size");
+        assert_eq!(ir_type(&model, "w"), None, "only declared types are read");
+    }
+
+    #[test]
+    fn keeps_types_through_the_passes() {
+        let float = |name| typed(name, DataType::Float, [1, 2, 2, 2].map(DimValue).into());
+        let mut proto = conv_bn_relu();
+        let graph_proto = proto.graph.as_mut().unwrap();
+        graph_proto.value_info = vec![float("h"), float("b")];
+        graph_proto.output = vec![float("y")];
+
+        let mut model = Model::from_proto(proto).unwrap();
+        Pipeline::standard(10).run(&mut model.graph);
+
+        // The fused node writes the value Relu wrote, type and all.
+        let [fused] = model.graph.node_ids()[..] else {
+            panic!("expected one node");
+        };
+        let y = model.graph.node(fused).unwrap().outputs[0];
+        let expected = TensorType::new(ElemType::Float, vec![1, 2, 2, 2]);
+        assert_eq!(model.graph.value(y).unwrap().ty, Some(expected));
     }
 
     #[test]

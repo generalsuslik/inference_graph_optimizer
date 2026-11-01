@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import onnx
 import torch
+from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference
 
 
 MODELS_DIR = Path(__file__).parent / "models"
@@ -40,6 +41,12 @@ def export(name):
         do_constant_folding=False,
         dynamo=False,
     )
+
+    # Shapes of every intermediate, for the memory planner. onnx.shape_inference stops at the
+    # first Reshape whose target shape is computed at runtime, which is most of a transformer;
+    # onnxruntime's symbolic inference propagates those computed values and gets all of them.
+    model = SymbolicShapeInference.infer_shapes(onnx.load(str(path)))
+    onnx.save(model, str(path))
 
     # Keep the inputs next to the model, keyed by graph input name, so bench.py feeds it the
     # same realistic values (token ids, attention masks) rather than random floats.
