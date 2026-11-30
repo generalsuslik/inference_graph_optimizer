@@ -143,7 +143,7 @@ iteration changes nothing (at most `--max-iterations`, 10 by default):
 7. `dce`, which removes what the rewrites left behind
 
 
-## Static memory report
+## Memory analysis and placement
 
 `onnx-opt --memory-report` reports memory before and after the selected passes.
 The input must declare static tensor types and shapes for every named node output.
@@ -174,12 +174,63 @@ The input column describes the imported graph: numeric Constant nodes have
 already become initializers. To report an import/export round trip without
 optimization, pass `--passes ''`.
 
-This is a static analysis, not measured process memory or an allocation plan
-used by ONNX Runtime. Inputs belong to the caller. Kernel workspaces, tensor
-aliasing (including reshape views), and in-place operations are not modeled.
+`--memory-plan plan.json` writes a concrete allocation table: offsets, sizes,
+aligned sizes and inclusive lifetimes, plus the total arena size. Choose
+`--memory-strategy naive|first-fit|best-fit` (default best-fit) and `--alignment 64`
+(a nonzero power of two). Naive never reuses memory; first-fit processes birth
+order; best-fit processes descending tensor sizes. Each plan is independently
+checked for overlapping live allocations, arena bounds and alignment.
+
+The allocation plan is a side artifact; ONNX Runtime continues to use its own
+allocator. Inputs belong to the caller. Kernel workspaces, tensor aliasing
+(including reshape views), and in-place operations are not modeled.
 Missing or symbolic activation shapes produce an error naming the value;
 unsupported initializer element widths also produce an error. Memory analysis
 finishes before the output file is written, so a reporting error leaves it intact.
 
 `onnx-memory::analyze` also exposes each value's lifetime and a per-step live-byte
 timeline for future buffer placement and plotting.
+
+## CLI usage and JSON output
+
+Build with Rust/Cargo and protoc; the resulting binary does not require Python.
+The CLI currently targets Unix systems, including GNU/Linux.
+
+```sh
+cargo build --release --locked -p onnx-opt
+benchmark/export.sh tiny_cnn
+target/release/onnx-opt benchmark/models/onnx/tiny_cnn.onnx \
+  -o /tmp/tiny_cnn.opt.onnx --memory-report \
+  --memory-plan /tmp/plan.json --memory-strategy best-fit --alignment 64 \
+  --report /tmp/report.json --stats
+```
+
+`--report` writes graph statistics, iteration and rewrite counts, opset versions,
+and memory/placement results before and after the selected passes. `--stats`
+prints operator counts and the number of intermediate values. The standalone
+`--memory-plan` JSON is the optimized graph's plan, also found in
+`memory_after.plan` in the full report. It includes the strategy, alignment,
+arena size, node order, and each allocation's name, shape, type, offsets, sizes
+and inclusive lifetime. `--memory-report` prints the arena size alongside the
+activation and initializer totals.
+
+When shapes are missing, `--report` marks memory as unavailable and explains why;
+`--memory-report` and `--memory-plan` require complete static output shapes and
+fail before writing results. Alignment must be a nonzero power of two. The CLI
+accepts at most 5000 nodes and files at most 1 GiB; `--max-iterations` is 1..=1000.
+
+All output paths must be distinct from each other and the input, including
+through symbolic and hard links. Artifacts are staged before publishing, so
+analysis and staging failures leave previous results intact. Publication of
+multiple files is not a single filesystem transaction.
+
+Run the Rust unit tests and memory CLI integration checks with:
+
+```sh
+cargo test --workspace --locked --offline
+```
+
+The memory CLI tests exercise all strategies and custom alignment, independently
+check allocation bounds and live overlaps, replay a small graph in the assigned
+arena, and verify handling of missing shapes, invalid arguments, aliased paths,
+and failed artifact staging.
