@@ -1,5 +1,8 @@
 //! Static activation memory for a sequential node order, without aliasing or in-place writes.
 
+mod planner;
+pub use planner::{Allocation, Plan, Strategy, plan};
+
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
